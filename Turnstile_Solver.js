@@ -9,6 +9,14 @@ const POOL_SIZE = parseInt(process.env.POOL_SIZE || '5', 10);
 const TIMEOUT = 30;
 const HEADLESS = process.env.HEADLESS === '1' || process.env.HEADLESS === 'true';
 
+let _reqSeq = 0;
+function logReq(reqId, msg, extra) {
+    const ts = new Date().toISOString().split('T')[1].replace('Z', '');
+    const line = `[${ts}] #${reqId} ${msg}`;
+    if (extra !== undefined) console.log(line, extra);
+    else console.log(line);
+}
+
 const HTML_UI = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -488,10 +496,14 @@ function findPatchrightExe() {
 }
 
 async function solve(siteUrl, siteKey, opts = {}) {
+    const reqId = opts.reqId || (++_reqSeq);
     const { proxy, cookies, storageState, cData, timeout = TIMEOUT } = opts;
     if (!siteUrl.endsWith('/')) siteUrl += '/';
     const t0 = Date.now();
+    logReq(reqId, `solve start  url=${siteUrl} sitekey=${siteKey} timeout=${timeout}s` + (cData ? ` cdata=${cData}` : '') + (proxy ? ` proxy=${proxy}` : ''));
     const perProxy = parseProxy(proxy);
+    const pooled = !perProxy && !storageState;
+    logReq(reqId, `context   ${pooled ? 'pooled' : 'fresh'}${perProxy ? ' +proxy' : ''}${storageState ? ' +storageState' : ''}`);
     const ctx = await grabCtx(perProxy, storageState);
     const pg = await ctx.newPage();
     let clicked = false;
@@ -499,12 +511,17 @@ async function solve(siteUrl, siteKey, opts = {}) {
     try {
         if (cookies) {
             const cookieArr = parseCookies(cookies, siteUrl);
-            if (cookieArr.length) await ctx.addCookies(cookieArr);
+            if (cookieArr.length) {
+                await ctx.addCookies(cookieArr);
+                logReq(reqId, `cookies   ${cookieArr.length} attached`);
+            }
         }
 
         const html = buildPage(siteKey, cData);
         await pg.route(siteUrl, r => r.fulfill({ body: html, status: 200 }));
+        logReq(reqId, `navigating ${siteUrl} (intercepted, serving widget html)`);
         await pg.goto(siteUrl, { timeout: 15000 });
+        logReq(reqId, `page loaded`);
 
         while (Date.now() - t0 < timeout * 1000) {
             const [tok, ci] = await pg.evaluate(`[
@@ -514,32 +531,41 @@ async function solve(siteUrl, siteKey, opts = {}) {
 
             if (tok && tok.length > 50) {
                 const elapsed = Math.round((Date.now() - t0) / 10) / 100;
+                logReq(reqId, `solved    ${elapsed}s  token=${tok.slice(0,24)}...`);
                 return { 'Solver By' : '@MrInsightX', time: elapsed, success: true, token: tok };
             }
 
             if (ci && !clicked) {
                 clicked = true;
+                logReq(reqId, `interactiveBegin detected -> scheduling click`);
                 setTimeout(async () => {
                     try {
                         const box = await pg.locator('.cf-turnstile').boundingBox();
-                        if (!box) return;
+                        if (!box) { logReq(reqId, `click      no boundingBox, skipping`); return; }
                         const tx = box.x + 25, ty = box.y + box.height / 2;
                         await pg.mouse.move(tx + 55, ty + 18);
                         await new Promise(r => setTimeout(r, 100));
                         await pg.mouse.move(tx, ty, { steps: 5 });
                         await new Promise(r => setTimeout(r, 80));
                         await pg.mouse.click(tx, ty);
-                    } catch {}
+                        logReq(reqId, `click      done at (${tx},${ty})`);
+                    } catch (e) {
+                        logReq(reqId, `click      failed: ${e.message}`);
+                    }
                 }, 180);
             }
 
             await new Promise(r => setTimeout(r, 250));
         }
 
+        logReq(reqId, `timeout   after ${timeout}s`);
         return { success: false, err: 'timeout' };
     } catch (e) {
+        logReq(reqId, `error     ${e.message}`);
         return { success: false, err: e.message };
     } finally {
+        const dur = ((Date.now() - t0) / 1000).toFixed(2);
+        logReq(reqId, `done      ${dur}s`);
         await pg.close();
         await dropCtx(ctx, perProxy, storageState);
     }
@@ -550,15 +576,17 @@ const app = express();
 app.get('/', (req, res) => res.send(HTML_UI));
 
 app.get('/solve', async (req, res) => {
+    const reqId = (++_reqSeq);
     const { url, sitekey, timeout, proxy, cookies, storageState, cdata } = req.query;
     if (!url) return res.status(400).json({ success: false, err: 'missing url' });
     if (!sitekey) return res.status(400).json({ success: false, err: 'missing sitekey' });
     try {
         res.json(await solve(url, sitekey, {
-            proxy, cookies, storageState, cData: cdata,
+            reqId, proxy, cookies, storageState, cData: cdata,
             timeout: timeout ? parseFloat(timeout) : TIMEOUT
         }));
     } catch (e) {
+        logReq(reqId, `route error ${e.message}`);
         res.status(500).json({ success: false, err: e.message });
     }
 });

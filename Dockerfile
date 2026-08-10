@@ -18,14 +18,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         tini \
     && rm -rf /var/lib/apt/lists/*
 
+RUN python3 -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
 WORKDIR /app
 
 COPY package.json package-lock.json* ./
 RUN if [ ! -f package-lock.json ]; then npm install --omit=dev; else npm ci --omit=dev; fi
 
-RUN python3 -m pip install --upgrade pip && \
-    python3 -m pip install patchright && \
-    python3 -m patchright install chromium
+RUN pip install --upgrade pip && \
+    pip install patchright && \
+    python -m patchright install chromium
 
 COPY . .
 

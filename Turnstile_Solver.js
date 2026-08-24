@@ -8,6 +8,7 @@ const PORT = process.env.PORT || 6767;
 const POOL_SIZE = parseInt(process.env.POOL_SIZE || '5', 10);
 const TIMEOUT = 30;
 const HEADLESS = process.env.HEADLESS === '1' || process.env.HEADLESS === 'true';
+const DEFAULT_UA = process.env.DEFAULT_UA || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:154.0) Gecko/20100101 Firefox/154.0';
 
 let _reqSeq = 0;
 function logReq(reqId, msg, extra) {
@@ -312,6 +313,7 @@ const HTML_UI = `<!DOCTYPE html>
 
         <div class="ep">
             <span>GET /solve?url=&lt;url&gt;&sitekey=&lt;key&gt;&proxy=&lt;proxy&gt;&cookies=&lt;cookies&gt;&cdata=&lt;cdata&gt;</span>
+            <span>GET /challenge?url=&lt;url&gt;&amp;api=&lt;protected-path&gt;&amp;proxy=&lt;proxy&gt;&amp;cookies=&lt;cookies&gt;  &#8212; CF managed challenge (cf_clearance)</span>
         </div>
     </div>
 
@@ -442,18 +444,19 @@ function parseCookies(s, url) {
 
 const DEFAULT_PROXY = parseProxy(process.env.PROXY);
 
-async function grabCtx(perProxy, storageState) {
-    const pooled = !perProxy && !storageState;
+async function grabCtx(perProxy, storageState, fresh, userAgent) {
+    const pooled = !fresh && !perProxy && !storageState && !userAgent;
     if (pooled && ctxPool.length > 0) return ctxPool.shift();
     const ctxOpts = { viewport: null };
     const proxy = perProxy || DEFAULT_PROXY;
     if (proxy) ctxOpts.proxy = proxy;
     if (storageState) ctxOpts.storageState = storageState;
+    if (userAgent) ctxOpts.userAgent = userAgent;
     return await browser.newContext(ctxOpts);
 }
 
-async function dropCtx(ctx, perProxy, storageState) {
-    const pooled = !perProxy && !storageState;
+async function dropCtx(ctx, perProxy, storageState, fresh) {
+    const pooled = !fresh && !perProxy && !storageState;
     if (pooled && ctxPool.length < POOL_SIZE) {
         ctxPool.push(ctx);
     } else {
@@ -574,6 +577,124 @@ async function solve(siteUrl, siteKey, opts = {}) {
 const app = express();
 
 app.get('/', (req, res) => res.send(HTML_UI));
+
+async function solveManagedChallenge(siteUrl, opts = {}) {
+    const reqId = opts.reqId || (++_reqSeq);
+    const { proxy, cookies, storageState, apiPath, ua, timeout = TIMEOUT } = opts;
+    const t0 = Date.now();
+    logReq(reqId, `challenge start  url=${siteUrl} timeout=${timeout}s` + (apiPath ? ` api=${apiPath}` : '') + (ua ? ` ua=${ua.slice(0, 24)}...` : '') + (proxy ? ` proxy=${proxy}` : ''));
+    const perProxy = parseProxy(proxy);
+    const ctx = await grabCtx(perProxy, storageState, true, ua);
+    const pg = await ctx.newPage();
+
+    let cfClearance = null;
+    let resolved = false;
+
+    try {
+        if (cookies) {
+            const cookieArr = parseCookies(cookies, siteUrl);
+            if (cookieArr.length) {
+                await ctx.addCookies(cookieArr);
+                logReq(reqId, `cookies   ${cookieArr.length} attached`);
+            }
+        }
+
+        const u = new URL(siteUrl);
+        const domain = u.hostname;
+        const origin = u.origin + '/';
+
+        const readClearance = async () => {
+            if (resolved) return;
+            try {
+                const cc = (await ctx.cookies(origin)).find(x => x.name === 'cf_clearance');
+                if (cc) { resolved = true; cfClearance = cc; }
+            } catch {}
+        };
+        pg.on('response', () => { readClearance(); });
+
+        await pg.goto(siteUrl, { timeout: 60000, waitUntil: 'domcontentloaded' }).catch(e => {
+            logReq(reqId, `goto       ${e.message}`);
+        });
+
+        await readClearance();
+
+        // If no cf_clearance yet, probe a protected endpoint to trigger Cloudflare.
+        // api accepts "path" or "METHOD:path" (e.g. "POST:/search").
+        if (!resolved) {
+            let probe = apiPath || u.pathname + u.search || '/';
+            let method = 'GET';
+            const mm = probe.match(/^(GET|POST|PUT|HEAD):(.+)$/i);
+            if (mm) { method = mm[1].toUpperCase(); probe = mm[2]; }
+            try {
+                const probeRes = await pg.evaluate(async ({ p, m }) => {
+                    const opts = { method: m, credentials: 'include' };
+                    if (m === 'POST') {
+                        opts.headers = { 'Content-Type': 'application/json' };
+                        opts.body = JSON.stringify({ q: '', generate: 'auto', loc: null });
+                    }
+                    const r = await fetch(p, opts);
+                    return { status: r.status };
+                }, { p: probe, m: method });
+                logReq(reqId, `probe      ${method} ${probe} -> HTTP ${probeRes.status}`);
+                if (probeRes.status >= 500) {
+                    logReq(reqId, `probe      retrying via full navigation`);
+                    await pg.goto(siteUrl, { timeout: 60000, waitUntil: 'domcontentloaded' }).catch(() => {});
+                }
+            } catch (e) {
+                logReq(reqId, `probe      ${e.message}`);
+            }
+            await readClearance();
+        }
+
+        if (!resolved) {
+            try {
+                const hasChallenge = await pg.evaluate(() => !!document.querySelector('iframe[src*="challenges.cloudflare.com"], iframe[src*="challenge-platform"]'));
+                if (hasChallenge) logReq(reqId, `challenge  present (waiting for cf_clearance...)`);
+            } catch {}
+        }
+
+        const deadline = Date.now() + timeout * 1000;
+        while (Date.now() < deadline && !resolved) {
+            await readClearance();
+            if (!resolved) await new Promise(r => setTimeout(r, 500));
+        }
+
+        const elapsed = Math.round((Date.now() - t0) / 10) / 100;
+        if (cfClearance) {
+            logReq(reqId, `cleared    ${elapsed}s  cf_clearance=${cfClearance.value.slice(0, 24)}...`);
+            return {
+                'Solver By': '@MrInsightX', time: elapsed, success: true,
+                challenge: 'managed', cf_clearance: cfClearance.value,
+                domain: cfClearance.domain,
+                cookies: (await ctx.cookies(origin)).map(c => `${c.name}=${c.value}`)
+            };
+        }
+        logReq(reqId, `timeout    no cf_clearance after ${timeout}s`);
+        return { success: false, err: 'no cf_clearance issued', time: elapsed };
+    } catch (e) {
+        logReq(reqId, `error      ${e.message}`);
+        return { success: false, err: e.message };
+    } finally {
+        await pg.close();
+        await dropCtx(ctx, perProxy, storageState, true);
+    }
+}
+
+app.get('/challenge', async (req, res) => {
+    const reqId = (++_reqSeq);
+    const { url, api, timeout, proxy, cookies, storageState, ua } = req.query;
+    if (!url) return res.status(400).json({ success: false, err: 'missing url' });
+    try {
+        res.json(await solveManagedChallenge(url, {
+            reqId, proxy, cookies, storageState, apiPath: api,
+            ua: ua || DEFAULT_UA,
+            timeout: timeout ? parseFloat(timeout) : TIMEOUT
+        }));
+    } catch (e) {
+        logReq(reqId, `route error ${e.message}`);
+        res.status(500).json({ success: false, err: e.message });
+    }
+});
 
 app.get('/solve', async (req, res) => {
     const reqId = (++_reqSeq);
